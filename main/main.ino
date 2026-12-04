@@ -11,6 +11,7 @@
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
+#include "logic.h"
 
 // board setup
 #define DATA_PIN 13
@@ -75,12 +76,8 @@ const unsigned long firmwareCheckInterval = 60 * 60 * 1000;
 unsigned long lastHashCheckMillis = 0;
 const unsigned long hashCheckInterval = 5 * 60 * 1000;  // 5 minute interval
 
-unsigned long previousMillis = 0;  // stores last time frame was updated
-int currentFrameIndex = 0;         // index of the current frame
-int currentAnimationIndex = 0;     // index of the current animation
-int currentRepeatCount = 0;        // Current count of how many times the animation has been repeated
-bool animationLoaded = false;      // flag to check if the animation details are loaded
-JsonObject currentAnimation;       // stores the current animation
+int currentAnimationIndex = 0;  // index of the current animation
+Playback playback;              // position within the current animation (see logic.h)
 
 // used to track the progress of different processes in order to display loading animations
 size_t progressStepsCompleted = 0;
@@ -443,7 +440,7 @@ void updateAndDisplayProgress(size_t processed, size_t total, CRGB color) {
 
   // Calculate progress as a percentage and number of LEDs to light
   uint8_t progressPercent = (processed * 100) / total;
-  uint16_t numLedsToLight = (processed * NUM_LEDS) / total;
+  uint16_t numLedsToLight = progressLedCount(processed, total, NUM_LEDS);
 
   Serial.printf("%u%% ", progressPercent);
 
@@ -563,17 +560,7 @@ void parseAndDisplayFrame() {
   for (int row = 0; row < LENGTH; ++row) {
     for (int col = 0; col < LENGTH; ++col) {
       int ledIndex = row * LENGTH + col;
-      int bufferIndex;
-
-      // account for serpentine layout of led strips
-      if (row % 2 == 0) {
-        // Even rows: direct mapping
-        bufferIndex = ledIndex * BYTES_PER_PIXEL;
-      } else {
-        // Odd rows: reverse order
-        int reverseCol = LENGTH - 1 - col;
-        bufferIndex = (row * LENGTH + reverseCol) * BYTES_PER_PIXEL;
-      }
+      int bufferIndex = serpentineIndex(row, col, LENGTH) * BYTES_PER_PIXEL;
 
       // Bounds checking to prevent memory corruption
       if (bufferIndex >= 0 && bufferIndex + 2 < SIZE) {
@@ -1030,75 +1017,40 @@ void setup() {
 }
 
 void loop() {
-  if (currentAnimationIndex < jsonMetadata["metadata"].as<JsonArray>().size()) {
-    if (!animationLoaded) {  // If this is the first frame of the animation, load the animation
-      currentAnimation = jsonMetadata["metadata"].as<JsonArray>()[currentAnimationIndex];
-      const char* animationID = currentAnimation["animationID"];
+  JsonArray animations = jsonMetadata["metadata"].as<JsonArray>();
+  if (currentAnimationIndex < animations.size()) {
+    JsonObject animation = animations[currentAnimationIndex];
+    JsonArray frameOrder = animation["frameOrder"].as<JsonArray>();
+    const char* animationID = animation["animationID"];
 
-      // Skip animations with invalid parameters
-      int repeatCount = currentAnimation["repeatCount"].as<int>();
-      JsonArray frameOrder = currentAnimation["frameOrder"].as<JsonArray>();
+    bool starting = !playback.loaded;
+    int step = stepPlayback(playback, millis(), frameOrder.size(),
+                            animation["repeatCount"].as<int>(), animation["frameDuration"].as<int>());
 
-      if (repeatCount <= 0 || frameOrder.size() == 0) {
-        Serial.print(F("Skipping invalid animation: "));
-        Serial.println(animationID);
-        currentAnimationIndex++;
-        return;  // Skip this loop iteration
-      }
-
-      Serial.print(F("Displaying Animation: "));
+    if (step == STEP_INVALID) {
+      Serial.print(F("Skipping invalid animation: "));
       Serial.println(animationID);
-
-      animationLoaded = true;
-      currentRepeatCount = 0;
-
-      // Enforce minimum frame duration to prevent CPU overload
-      int frameDuration = currentAnimation["frameDuration"].as<int>();
-      if (frameDuration < 16) frameDuration = 16;  // Minimum 16ms (~60 FPS)
-
-      previousMillis = millis() - frameDuration;  // Reset timing for immediate first frame
+      currentAnimationIndex++;
+      return;  // Skip this loop iteration
     }
 
-    // Enforce minimum frame duration in timing check too
-    int frameDuration = currentAnimation["frameDuration"].as<int>();
-    if (frameDuration < 16) frameDuration = 16;
+    if (starting) {
+      Serial.print(F("Displaying Animation: "));
+      Serial.println(animationID);
+    }
 
-    if (millis() - previousMillis >= frameDuration) {
-      // Time to show the next frame
-      JsonArray frameOrder = currentAnimation["frameOrder"].as<JsonArray>();
-      if (currentFrameIndex < frameOrder.size()) {
-        // If there are more frames to display
-        const char* currentFrameID = frameOrder[currentFrameIndex];
-
-        readFrameFromSPIFFS(currentFrameID);
-        parseAndDisplayFrame();
-
-        previousMillis = millis();  // save the last time a frame was displayed
-        currentFrameIndex++;
-      } else {
-        // All frames displayed, but need to wait for frame duration before transitioning
-        // Check if enough time has passed since the last frame was displayed
-        if (millis() - previousMillis >= frameDuration) {
-          // Check if the animation needs to be repeated
-          if (currentRepeatCount < currentAnimation["repeatCount"].as<int>() - 1) {
-            // Repeat the animation again
-            currentRepeatCount++;
-            currentFrameIndex = 0;                      // Reset frame index to restart the animation
-            previousMillis = millis() - frameDuration;  // Reset timing for immediate repeat
-          } else {
-            // No more repeats, move to the next animation
-            currentFrameIndex = 0;
-            currentAnimationIndex++;
-            animationLoaded = false;
-            currentRepeatCount = 0;  // Reset repeat count for the next animation
-          }
-        }
-      }
+    if (step >= 0) {
+      const char* currentFrameID = frameOrder[step];
+      readFrameFromSPIFFS(currentFrameID);
+      parseAndDisplayFrame();
+      playback.previousMillis = millis();  // time the frame from when it was actually displayed
+    } else if (step == STEP_DONE) {
+      currentAnimationIndex++;
     }
   } else {
     // All animations done, reset for the next loop
     currentAnimationIndex = 0;
-    animationLoaded = false;
+    playback = Playback();
   }
 
   if (millis() - lastFirmwareCheckMillis >= firmwareCheckInterval) {
@@ -1128,8 +1080,7 @@ void loop() {
 
         // Reset animation parameters if new metadata is fetched
         currentAnimationIndex = 0;
-        currentFrameIndex = 0;
-        animationLoaded = false;
+        playback = Playback();
       } else {
         Serial.println(F("Local metadata is up to date."));
       }
