@@ -21,3 +21,11 @@ Loading animations indicate different processes. If the loading animation color 
 * Green: firmware is updating
 * Blue: fetching and saving new data
 * Red: old files are being cleaned up
+## Tests
+The hardware-free logic lives in `main/logic.h` and can be tested on a PC without the device:
+
+```
+mkdir -p build && g++ -std=c++17 -Wall -Wextra -Imain test/test_logic.cpp -o build/test_logic && build/test_logic
+```
+
+GitHub Actions runs these tests and compiles the sketch on every push.
